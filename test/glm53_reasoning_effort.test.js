@@ -1,8 +1,8 @@
 /*-------------------------------------------------------------------------
  *
- * glm-5.3 / glm-5.3-flash (BigModel) reasoning_effort regression tests.
+ * glm-5.4 / glm-5.3 / glm-5.3-flash (BigModel) reasoning_effort regression tests.
  *
- * Model types glm-5.3 and glm-5.3-flash (BigModel) declare model-specific
+ * Model types glm-5.4, glm-5.3 and glm-5.3-flash (BigModel) declare model-specific
  * features (MODEL_TYPE_FEATURES in lib/config/home.js):
  *   - reasoning defaults to ON (deep-reasoning model)
  *   - option `reasoning_effort` ∈ { max (default/recommended), high, low }
@@ -12,8 +12,8 @@
  *   2. CLI: /model add|set reject invalid effort values; glm-5.3 add
  *      defaults reasoning on
  *   3. adapter wire mapping: applyModelTypeFeatures / streamOpenAI inject
- *      thinking:{type:'enabled'} + reasoning_effort ONLY for the glm-5.3
- *      family (glm-5.3 / glm-5.3-flash)
+ *      thinking:{type:'enabled'} + reasoning_effort ONLY for the glm
+ *      deep-reasoning family (glm-5.4 / glm-5.3 / glm-5.3-flash)
  *   4. client: LLMClient forwards modelType/modelOptions to the adapter
  *
  * Run:  node --test test/glm53_reasoning_effort.test.js
@@ -62,6 +62,17 @@ test('glm-5.3 declares reasoning_effort (max/high/low, default max) and default 
   assert.equal(modelTypeDefaultReasoning('generic'), false);
   assert.equal(modelTypeFeatures('glm-5.2'), null, 'no feature block for other types');
   assert.equal(modelTypeFeatures('GLM-5.3').options.reasoning_effort.default, 'max', 'case-insensitive');
+});
+
+test('glm-5.4 declares the same feature set as glm-5.3', () => {
+  const feats = modelTypeFeatures('glm-5.4');
+  assert.ok(feats, 'glm-5.4 has declared features');
+  assert.deepEqual(feats.options.reasoning_effort.values, ['max', 'high', 'low']);
+  assert.equal(feats.options.reasoning_effort.default, 'max');
+  assert.equal(modelTypeDefaultReasoning('glm-5.4'), true, 'glm-5.4 defaults reasoning on');
+  assert.equal(effectiveModelOptions('glm-5.4', {}).reasoning_effort, 'max', 'default effort max');
+  assert.equal(effectiveModelOptions('glm-5.4', { reasoning_effort: 'HIGH' }).reasoning_effort, 'high', 'case-normalized');
+  assert.equal(validateModelOptionsForType('glm-5.4', { reasoning_effort: 'medium' })?.includes('reasoning_effort must be one of'), true, 'enum validation applies');
 });
 
 test('glm-5.3-flash declares the same feature set as glm-5.3', () => {
@@ -200,6 +211,12 @@ test('applyModelTypeFeatures maps glm-5.3 to thinking + reasoning_effort (and on
   applyModelTypeFeatures(flash, { modelType: 'glm-5.3-flash', modelOptions: { reasoning_effort: 'low' }, enableReasoning: true });
   assert.deepEqual(flash.thinking, { type: 'enabled' }, 'flash gets the thinking block');
   assert.equal(flash.reasoning_effort, 'low');
+
+  // glm-5.4 shares the same wire mapping (same deep-reasoning family).
+  const v54 = {};
+  applyModelTypeFeatures(v54, { modelType: 'glm-5.4', modelOptions: { reasoning_effort: 'low' }, enableReasoning: true });
+  assert.deepEqual(v54.thinking, { type: 'enabled' }, 'glm-5.4 gets the thinking block');
+  assert.equal(v54.reasoning_effort, 'low');
 });
 
 function makeSseResp(chunks) {
@@ -263,6 +280,10 @@ test('streamOpenAI sends thinking + reasoning_effort for glm-5.3 end to end', as
   const flash = await captureStreamBody({ ...base, model: 'glm-5.3-flash', modelType: 'glm-5.3-flash', modelOptions: {} });
   assert.deepEqual(flash.thinking, { type: 'enabled' }, 'flash gets the thinking block end to end');
   assert.equal(flash.reasoning_effort, 'max', 'flash defaults to max');
+
+  const v54 = await captureStreamBody({ ...base, model: 'glm-5.4', modelType: 'glm-5.4', modelOptions: { reasoning_effort: 'high' } });
+  assert.deepEqual(v54.thinking, { type: 'enabled' }, 'glm-5.4 gets the thinking block end to end');
+  assert.equal(v54.reasoning_effort, 'high', 'explicit effort is honored');
 });
 
 test('LLMClient forwards modelType/modelOptions to the OpenAI adapter', async () => {
@@ -383,6 +404,11 @@ test('streamAnthropic sends thinking + reasoning_effort for glm-5.3 (anthropic-c
   const flash = await captureAnthropicBody({ ...base, model: 'glm-5.3-flash', modelType: 'glm-5.3-flash', modelOptions: {} });
   assert.equal(flash.reasoning_effort, 'max', 'flash defaults to max');
   assert.ok(flash.thinking, 'flash keeps the thinking block');
+
+  // glm-5.4 on the anthropic-compatible endpoint: same mapping.
+  const v54 = await captureAnthropicBody({ ...base, model: 'glm-5.4', modelType: 'glm-5.4', modelOptions: {} });
+  assert.equal(v54.reasoning_effort, 'max', 'glm-5.4 defaults to max');
+  assert.ok(v54.thinking, 'glm-5.4 keeps the thinking block');
 
   // Other model types: unchanged body (no effort field).
   const other = await captureAnthropicBody({ ...base, model: 'glm-5.2', modelType: 'glm-5.2', modelOptions: {} });

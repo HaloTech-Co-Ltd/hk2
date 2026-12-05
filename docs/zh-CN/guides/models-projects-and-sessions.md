@@ -66,7 +66,7 @@ Claude Code 首启导入与 MCP 服务器。完整参数参考见
 | `--multimodal=on\|off` | 多模态输入（默认 `off`）；`on` 后可附图片 / 视频 / 语音——见[多模态输入](#多模态输入) |
 
 `--model-type` 声明模型家族，hk2 据此应用家族专属行为。声明了特性的类型会
-校验 `--model-options` 取值——例如 `--model-type=glm-5.3`（与
+校验 `--model-options` 取值——例如 `--model-type=glm-5.4`（与 glm-5.3、
 `glm-5.3-flash`）接受 `{"reasoning_effort":"max"}`，默认且推荐 max（深度
 推理），可选 high（增强推理）/ low（轻量推理）。省略该参数（或旧记录缺少该字段）
 默认 `generic`；传入**未知**类型会被命令拒绝。

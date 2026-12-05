@@ -85,7 +85,8 @@ Field notes:
 - `modelType` — family declaration validated by `/model add|set
   --model-type`; defaults to `generic`. `/model types` lists all values.
 - `modelOptions` — model-specific options object (e.g.
-  `{"reasoning_effort":"max"}` for the glm-5.3 family), validated against
+  `{"reasoning_effort":"max"}` for the glm deep-reasoning family — glm-5.4 /
+  glm-5.3 / glm-5.3-flash), validated against
   the type's declared features. Written by `/model add|set
   --model-options`; the runtime reads the `modelOptions` key, so hand-edited
   entries must use exactly that name.

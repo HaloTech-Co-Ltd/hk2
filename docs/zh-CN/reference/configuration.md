@@ -78,7 +78,8 @@ chmod 为 0600（尽力而为——chmod 失败会被忽略；其他平台未必
   不存在”。
 - `modelType`——`/model add|set --model-type` 校验的家族声明；默认
   `generic`。`/model types` 列出全部取值。
-- `modelOptions`——模型专属的选项对象（如 glm-5.3 家族的
+- `modelOptions`——模型专属的选项对象（如 glm 深度推理家族 glm-5.4 / glm-5.3 /
+  glm-5.3-flash 的
   `{"reasoning_effort":"max"}`），并根据类型声明的特性进行校验。由
   `/model add|set --model-options` 写入；运行时读取的是 `modelOptions`
   键，手工编辑时必须使用这个精确名称。

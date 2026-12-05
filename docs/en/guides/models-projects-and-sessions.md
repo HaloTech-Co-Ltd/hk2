@@ -72,7 +72,7 @@ Common flags (full list in [Slash commands](../reference/slash-commands.md)):
 
 `--model-type` declares the model family so hk2 can apply family-specific
 behavior. Types with declared features validate `--model-options` — e.g.
-`--model-type=glm-5.3` (and `glm-5.3-flash`) accepts
+`--model-type=glm-5.4` (and `glm-5.3` / `glm-5.3-flash`) accepts
 `{"reasoning_effort":"max"}` with max (deep reasoning) the default and
 recommended, or high (enhanced) / low (light). Omitting the flag (or an old
 record missing the field) defaults to `generic`; passing an **unknown** type
