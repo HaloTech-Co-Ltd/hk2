@@ -163,7 +163,13 @@ tools. Guardrails:
   (`HK2_STUCK_NUDGE_LIMIT`, default 10 nudges) is exhausted without the model
   escaping does the loop abort. Any real progress (a different signature or
   result) re-arms the full budget. An absolute cap of 1000 rounds remains as a
-  backstop. A coded `NO_PROGRESS_TURNS` 6-round no-progress guard exists but
+  per-**segment** backstop, but it no longer ends a healthy long task: when
+  the segment budget runs out with the transcript in a valid state, the loop
+  throws a typed signal that the turn pipeline catches and turns into an
+  **automatic continuation** — a fresh segment budget with a continuation
+  message telling the model to keep going (zero user configuration; see
+  `HK2_LOOP_CONTINUATION_LIMIT`). A coded `NO_PROGRESS_TURNS` 6-round
+  no-progress guard exists but
   is currently unreachable (its condition requires zero pending tool calls,
   which returns first) — do not rely on it.
 - **Mid-task input queueing** — plain text typed while a turn runs is queued

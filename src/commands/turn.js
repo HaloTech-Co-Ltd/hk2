@@ -54,7 +54,7 @@ import { estimateTokensFromChars } from '../../lib/llm/client.js';
 import { runPhaseWithFallback, runPhaseWithSkipOnUnreachable } from '../phase_fallback.js';
 import { buildTools } from '../../lib/agent/tools.js';
 import { getMcpTools } from '../../lib/agent/mcp.js';
-import { runLoop } from '../../lib/agent/loop.js';
+import { runLoop, isLoopCapError, buildCapContinuationText, loopContinuationLimit } from '../../lib/agent/loop.js';
 import { buildKbStats, fallbackKind, classifyRead } from '../../lib/agent/kb_stats.js';
 import { buildSystemPrompt } from '../../lib/agent/system_prompt.js';
 import { buildPermissionPromptSummary } from '../../lib/config/setting.js';
@@ -1565,7 +1565,7 @@ export async function runTurn(userText, session, ctx, ui, opts = {}) {
     },
   };
 
-  // ---- Overflow-recovery re-run loop --------------------------------------
+  // ---- Overflow-recovery + cap-continuation re-run loop --------------------
   // The turn-boundary auto-compact (maybeAutoCompact at the top of runTurn) is
   // deliberately gentle: it never interrupts an in-flight action, so a task
   // whose context balloons mid-run (huge tool results) can still hit the
@@ -1576,8 +1576,26 @@ export async function runTurn(userText, session, ctx, ui, opts = {}) {
   // Capped at 2 recoveries per turn: if compaction cannot make the prompt fit
   // (e.g. the tail itself exceeds the window), we surface the original error
   // rather than looping compact→400→compact forever.
+  //
+  // The same re-run loop now also services the agent-loop ABSOLUTE SAFETY CAP
+  // (1000 rounds/segment). The cap used to be a cliff that killed genuinely
+  // long tasks — the fix makes it a segment boundary: runLoop throws a TYPED
+  // signal (isLoopCapError) with its turns/toolCalls payload, and this loop
+  // re-runs with a fresh segment budget, automatically, with ZERO user
+  // configuration (a user should never have to size a turn limit for a task
+  // they can't predict). The continuation budget (loopContinuationLimit,
+  // default 8) bounds a task that never converges; 0 restores the legacy
+  // fail-fast behavior for debugging. Convergence pressure is built into the
+  // injected continuation message (batch actions / drive to completion).
   const MAX_OVERFLOW_RECOVERIES = 2;
+  const CAP_CONTINUATION_LIMIT = loopContinuationLimit();
   let overflowRecoveries = 0;
+  let capContinuations = 0;
+  // Cumulative turn/tool-call counts across loop segments (the raw `turns`/
+  // `toolCalls` fields only cover the LAST segment). Aggregated so the
+  // end-of-turn usage line and the transcript reflect the whole task.
+  let capTotalTurns = 0;
+  let capTotalToolCalls = 0;
   let result;
   try {
     for (;;) {
@@ -1649,12 +1667,75 @@ export async function runTurn(userText, session, ctx, ui, opts = {}) {
       },
       // No fixed maxTurns — the loop runs until a final text answer, the
       // corrective-nudge budget being exhausted (see lib/agent/loop.js and
-      // HK2_STUCK_NUDGE_LIMIT), the 1000-round absolute cap, abort, or an
-      // exception. The NO_PROGRESS_TURNS branch is currently unreachable;
-      // see lib/agent/loop.js.
+      // HK2_STUCK_NUDGE_LIMIT), the per-segment absolute cap (1000 rounds;
+      // hitting it triggers an AUTOMATIC continuation re-run right here in
+      // this catch, so a genuinely long task is never killed — see the
+      // cap-continuation note above), abort, or an exception. The
+      // NO_PROGRESS_TURNS branch is currently unreachable; see lib/agent/loop.js.
       });
+        result = {
+          turns: result.turns + capTotalTurns,
+          lastText: result.lastText,
+          toolCalls: result.toolCalls + capTotalToolCalls,
+        };
         break; // task finished normally
       } catch (loopErr) {
+        // Cap continuation — the loop reached its per-segment round cap while
+        // the task was still healthy (typed signal, transcript pairing
+        // intact, stuck detector did NOT abort). Re-run with a fresh segment
+        // budget instead of surfacing an error. Budget-check FIRST: with no
+        // budget left, annotate the typed signal with what already happened
+        // and re-throw — the user sees "ran N segments (M continuations),
+        // budget exhausted", not a bare "set a higher cap" demand (they
+        // should never be asked to configure a cap at all).
+        if (isLoopCapError(loopErr)) {
+          if (abortCtrl.signal.aborted) throw loopErr;
+          if (capContinuations >= CAP_CONTINUATION_LIMIT) {
+            loopErr.message = `agent loop stopped after ${loopErr.turns + capTotalTurns} rounds across ${capContinuations + 1} segments: the task did not converge within the continuation budget (${CAP_CONTINUATION_LIMIT} automatic continuations, ` + `${loopErr.toolCalls + capTotalToolCalls} tool calls). The last guidance asked the model to drive to completion — it kept running instead. Consider narrowing the task or raising HK2_LOOP_CONTINUATION_LIMIT.`;
+            throw loopErr;
+          }
+          capContinuations++;
+          // Cumulative totals INCLUDING this capped segment (aggregated before
+          // the re-run; the final segment's counts arrive in `result`).
+          capTotalTurns += loopErr.turns;
+          capTotalToolCalls += loopErr.toolCalls;
+          const contText = buildCapContinuationText({
+            totalTurns: capTotalTurns,
+            toolCalls: capTotalToolCalls,
+            maxTurns: loopErr.maxTurns,
+            contNo: capContinuations,
+            contLimit: CAP_CONTINUATION_LIMIT,
+          });
+          // Message position: after the final tool results of the capped
+          // segment — legal (pairing complete), same convention the stuck
+          // detector and compactForContextOverflow already use for mid-stream
+          // guidance. The Anthropic adapter hoists it into the system prompt.
+          session.messages.push({ role: 'system', content: contText });
+          try {
+            await session.transcript?.logMeta('loop-cap-continuation', {
+              segment: capContinuations,
+              limit: CAP_CONTINUATION_LIMIT,
+              rounds: loopErr.turns,
+              toolCalls: loopErr.toolCalls,
+              totalRounds: capTotalTurns,
+              totalToolCalls: capTotalToolCalls,
+            });
+            // The injected continuation guidance is a transcript event, not an
+            // assistant message; logMeta mirrors the stuck-nudge audit trail.
+          } catch { /* transcript persistence is best-effort */ }
+          ctx.print(style.warning(`${style.ICON.warn} long task: ${loopErr.turns}-round segment done (${loopErr.toolCalls} tool calls) — continuing automatically (${capContinuations}/${CAP_CONTINUATION_LIMIT})`));
+          // Fresh render state for the re-run, mirroring the overflow path:
+          // reset the markdown stream and per-loop token accounting, and re-arm
+          // the spinner so the next LLM call renders normally.
+          ui.stream.reset();
+          session.tokens.loopIn = 0;
+          session.tokens.loopOut = 0;
+          session.tokens.loopPeakIn = 0;
+          session.tokens.loopPeakOut = 0;
+          ui.phase('waiting for model');
+          continue; // re-run the loop on the continued conversation
+        }
+
         // Context-overflow recovery: only when auto-compaction is on, this is
         // genuinely a context-length rejection (not an abort / 5xx / stuck),
         // and we still have recovery budget. Everything else re-throws to the
