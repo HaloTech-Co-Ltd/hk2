@@ -155,6 +155,65 @@ test('stateless tool: identical signature AND result — nudged with a fresh gra
   assert.equal(nudges[0].repeats, 3);
 });
 
+test('OSCILLATION BUG REPRO: same signature trips after a brief escape — nudges ESCALATE (no reset to 1/10)', async () => {
+  // The live incident: `grep -rn 'ResourceOwnerRememberTupleDesc...'` ×4 →
+  // corrective nudge 1/10 → ONE different round (the "escape") → the same
+  // grep ×4 again → nudge 1/10 again → ... forever. The old code reset the
+  // WHOLE nudge budget on any single different round, so an oscillating
+  // model never reached the abort. The per-signature cumulative debt fixes
+  // it: this signature escalates 1,2 (and would keep climbing to the limit).
+  const grepSig = { name: 'bash', arguments: JSON.stringify({ command: "grep -rn 'ResourceOwnerRememberTupleDesc' src/" }) };
+  const tools = fakeTools({
+    bash: (a) => ({ stdout: 'same output every time' }),
+  });
+  const llm = fakeLLM([
+    ...identicalRounds(4, grepSig),   // trip → nudge #1 for this signature
+    [{ name: 'bash', arguments: '{"command":"ls"}' }],  // brief "escape" (different signature)
+    ...identicalRounds(4, grepSig),   // SAME signature trips again → must escalate to #2
+    [{ name: 'bash', arguments: '{"command":"ls"}' }],
+    ...identicalRounds(4, grepSig),   // → #3
+    'model finally stops and answers',
+  ]);
+  const nudges = [];
+  const messages = [{ role: 'user', content: 'investigate' }];
+  const res = await runLoop({ llm, messages, tools, callbacks: { onStuckNudge: (i) => nudges.push(i) } });
+  assert.equal(res.toolCalls, 14);
+  const grepNudges = nudges.filter((n) => String(n.signature).includes('grep -rn'));
+  assert.equal(grepNudges.length, 3, 'same signature tripped three times');
+  assert.deepEqual(grepNudges.map((n) => n.nudgeNo), [1, 2, 3], 'nudge numbers ESCALATE for the same signature — the oscillation never restarts at 1');
+  const lsNudges = nudges.filter((n) => String(n.signature).includes('ls'));
+  assert.equal(lsNudges.length, 0, 'the interleaved different calls never accumulated enough repeats to trip');
+}
+);
+
+test('oscillation guard: brief escape does NOT decay debt; 24+ rounds of absence DOES', async () => {
+  // Two facets of STUCK_SIG_COOLDOWN_ROUNDS:
+  //  (a) A one-round escape is well within the cooldown → debt carries over.
+  //  (b) A genuine task-phase change: the signature stays absent for 25+
+  //      rounds, then legitimately recurs — debt restarts at 1 (legal reuse
+  //      in a later phase is not penalized).
+  const grepSig = { name: 'bash', arguments: JSON.stringify({ command: 'grep pattern' }) };
+  const otherRounds = Array.from({ length: 25 }, () => [{ name: 'bash', arguments: '{"command":"ls"}' }]);
+  const tools = fakeTools({
+    bash: (a) => ({ stdout: 'same output every time' }),
+  });
+  const llm = fakeLLM([
+    ...identicalRounds(4, grepSig),   // trip → nudge #1
+    ...otherRounds,                   // 25 different rounds — exceeds the 24-round cooldown
+    ...identicalRounds(4, grepSig),   // trip again → debt decayed → nudge #1 (fresh budget)
+    'done',
+  ]);
+  const nudges = [];
+  const res = await runLoop({ llm, messages: [{ role: 'user', content: 'go' }], tools, callbacks: { onStuckNudge: (i) => nudges.push(i) } });
+  assert.equal(grepNudges(nudges).length, 2);
+  assert.deepEqual(grepNudges(nudges).map((n) => n.nudgeNo), [1, 1], '24+ rounds of absence decays the debt back to a fresh budget');
+}
+);
+
+function grepNudges(nudges) {
+  return nudges.filter((n) => String(n.signature).includes('grep pattern'));
+}
+
 test('genuine infinite loop: nudges escalate 1..N then abort — the guard still exists', async () => {
   // A model that NEVER escapes: every round identical forever. The detector
   // nudges nudgeLimit times (escalating), then aborts with the new message.
@@ -235,9 +294,22 @@ test('nudge text is progressive: 1/N vs FINAL escalation, includes the signature
   assert.match(first, /1\/10/);
   assert.ok(!/FINAL/.test(first));
   assert.match(first, /bash\|\{"command":"ls"\}/);
+  // The directive the user demanded: the message must plainly state that
+  // the repeated COMMAND ITSELF is erroneous and retrying it is meaningless.
+  assert.match(first, /defect is in the command itself/);
+  assert.match(first, /Repeating a command that already failed or returned nothing useful is a meaningless action/);
+  // Option 1 must lead with "the command is BROKEN" + root-causing it.
+  assert.match(first, /The command is BROKEN: re-read its exact error/);
   assert.match(first, /ROOT CAUSE|root.?cause/i);
   assert.match(first, /WAIT LONGER IN ONE CALL/i);
   assert.match(first, /STOP calling tools and answer/i);
+  // First notice has no "already corrected" line yet.
+  assert.ok(!/an earlier notice was already followed/.test(first));
+
+  const second = buildStuckNudgeText('bash|{"command":"ls"}', 2, 10);
+  assert.match(second, /correction 2\/10 for this EXACT call/);
+  assert.match(second, /an earlier notice was already followed by this same call again/);
+  assert.match(second, /Abandon it/);
 
   const last = buildStuckNudgeText('read|{"path":"x"}', 10, 10);
   assert.match(last, /FINAL corrective notice \(10\/10\)/);
@@ -246,6 +318,22 @@ test('nudge text is progressive: 1/N vs FINAL escalation, includes the signature
   // Very long signatures are truncated, not dropped.
   const long = buildStuckNudgeText('bash|' + 'x'.repeat(1000), 1, 10);
   assert.ok(long.length < 2000);
+});
+
+test('nudge escalation from 2nd notice on tells the model to ABANDON the corrected-and-repeated call', () => {
+  // Same signature trips three times (oscillating model). Notices 2 and 3
+  // must carry the "you already ignored a correction for this exact call"\n  // verdict — the mechanism that makes the model abandon, not retry.
+  const n1 = buildStuckNudgeText("bash|grep x", 1, 10);
+  const n2 = buildStuckNudgeText("bash|grep x", 2, 10);
+  const n3 = buildStuckNudgeText("bash|grep x", 3, 10);
+  assert.ok(!/earlier notice/.test(n1));
+  assert.match(n2, /earlier notice was already followed/);
+  assert.match(n3, /earlier notice was already followed/);
+  // The "meaningless action" verdict is on every notice.
+  for (const n of [n1, n2, n3]) {
+    assert.match(n, /defect is in the command itself/);
+    assert.match(n, /meaningless action/);
+  }
 });
 
 test('mixed signature change resets the counter (alternating signatures never trip)', async () => {

@@ -156,13 +156,23 @@ tools. Guardrails:
 - **Stuck detection & correction** — on the **fourth** consecutive round with
   the same tool-call signature and result fingerprint (three repeats beyond
   the initial occurrence) the loop injects a progressive **corrective system
-  message** telling the model to break the loop — diagnose the root cause of a
-  failing call, switch a not-yet-ready poll to a single longer wait, or stop
-  and answer with what is known — then resets the repeat window. A repeated
+  message** that states plainly: the repeated command itself is erroneous —
+  identical call → identical (failing / empty) result means the defect is in
+  the invocation, so re-running it unchanged is a meaningless action. It then
+  directs the model to break the loop: root-cause the defective command (wrong
+  pattern / path / arguments), switch a not-yet-ready poll to a single longer
+  wait, or stop and answer with what is known — then resets the repeat window.
+  From the second notice for the same call it also says an earlier correction
+  was already ignored and the call came back — a verdict to ABANDON the call,
+  not retry it. A repeated
   tool call is never fatal by itself: only after the whole corrective budget
-  (`HK2_STUCK_NUDGE_LIMIT`, default 10 nudges) is exhausted without the model
-  escaping does the loop abort. Any real progress (a different signature or
-  result) re-arms the full budget. An absolute cap of 1000 rounds remains as a
+  (`HK2_STUCK_NUDGE_LIMIT`, default 10 nudges) for the **same signature** is
+  exhausted without the model escaping does the loop abort. The budget is
+  cumulative per signature: escaping into a few different rounds and falling
+  back into the same repeated call escalates the notice (1, 2, 3, ...) instead
+  of restarting at 1 — the oscillation that once looped forever on "1/10".
+  Debt decays only after the signature stays absent for 24 rounds, so a
+  legitimate reuse in a later task phase is not penalized. An absolute cap of 1000 rounds remains as a
   per-**segment** backstop, but it no longer ends a healthy long task: when
   the segment budget runs out with the transcript in a valid state, the loop
   throws a typed signal that the turn pipeline catches and turns into an
